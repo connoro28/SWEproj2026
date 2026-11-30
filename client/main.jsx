@@ -118,9 +118,87 @@ function Dashboard({ user, setUser }) {
         <p className="build-note">Goals are saved as drafts and can be activated once they have a stake photo. Active goals take one photo check-in per day, which your friends see in their feed. Stake photos stay private unless you miss your deadline.</p></>}
       {view === 'feed' && <Feed onSignedOut={() => setUser(null)} />}
       {view === 'account' && <><div className="page-heading"><div><h1>My account</h1></div></div><section className="account-card"><dl><dt>Name</dt><dd>{user.name}</dd><dt>Email</dt><dd>{user.email}</dd><dt>Account type</dt><dd>{user.role}</dd></dl><p className="muted">Your private stake photos are visible only to you.</p></section></>}
-      {view === 'admin' && <><div className="page-heading"><div><h1>Member directory</h1><p className="muted">The newest 100 accounts. Content review and account management are planned for a later version.</p></div></div><div className="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead><tbody>{users.map(u => <tr key={u.id}><td>{u.name}</td><td>{u.email}</td><td>{u.role}</td><td>{u.account_status}</td></tr>)}</tbody></table></div></>}
+      {view === 'admin' && <AdminPanel users={users} />}
     </main>
   </div>;
+}
+
+const reportReasonLabels = {
+  explicit_material: 'Explicit Material',
+  self_harm: 'Self-harm',
+  offensive: 'Offensive',
+  not_contributing_to_goal: 'Not contributing to goal',
+};
+
+function AdminPanel({ users }) {
+  const [reports, setReports] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busyId, setBusyId] = useState(null);
+
+  async function loadReports() {
+    setError('');
+    try {
+      const result = await api('/admin/photo-reports');
+      setReports(result.reports);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { loadReports(); }, []);
+
+  async function review(report, action) {
+    if (action === 'remove' && !window.confirm('Remove this photo and its check-in, if it is one? This cannot be undone.')) return;
+    setBusyId(report.id);
+    setError('');
+    setNotice('');
+    try {
+      await api(`/admin/photo-reports/${report.id}/review`, { method: 'POST', body: { action } });
+      setNotice(action === 'verify' ? 'Photo verified and report closed.' : 'Photo removed and report closed.');
+      await loadReports();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const statusLabel = status => status === 'open' ? 'Needs review' : status === 'dismissed' ? 'Verified / kept' : 'Denied / removed';
+
+  return <>
+    <div className="page-heading"><div><h1>Administration</h1><p className="muted">Review reported photos and flagged check-ins.</p></div></div>
+    {error && <p className="error" role="alert">{error} <button className="text-button" onClick={loadReports}>Retry</button></p>}
+    {notice && <p className="success" role="status">{notice}</p>}
+    <section className="admin-section">
+      <div className="section-title"><h2>Reported photos and check-ins</h2></div>
+      {loading ? <p role="status">Loading reports…</p> : reports.length === 0
+        ? <section className="empty"><h2>No reports yet</h2><p>New photo reports will appear here for review.</p></section>
+        : <div className="admin-report-list">{reports.map(report => <article className="admin-report" key={report.id}>
+          {report.photo_id
+            ? <img className="admin-report-photo" src={`/api/photos/${report.photo_id}`} alt={`Reported ${report.photo_kind === 'checkin' ? 'check-in' : 'released stake'} for ${report.goal_title || 'a goal'}`} />
+            : <div className="admin-report-removed">Photo removed</div>}
+          <div className="admin-report-details">
+            <h3>{report.goal_title || 'Goal no longer available'}</h3>
+            <p>{report.photo_kind === 'checkin' ? 'Flagged check-in' : report.photo_kind === 'stake' ? 'Released stake' : 'Reported photo'}{report.checkin_date ? ` · ${report.checkin_date}` : ''}{report.stake_missed_date ? ` · missed ${report.stake_missed_date}` : ''}</p>
+            <p>Photo owner: {report.owner_name || 'Unavailable'} · Reported by: {report.reporter_name}</p>
+            <p>Reason: {reportReasonLabels[report.reason] || report.reason} · Reported {new Date(report.created_at).toLocaleString()}</p>
+            <p className="admin-report-status">{statusLabel(report.status)}{report.reviewed_at ? ` · reviewed ${new Date(report.reviewed_at).toLocaleString()}` : ''}</p>
+            {report.status === 'open' && <div className="admin-report-actions">
+              <button className="secondary" onClick={() => review(report, 'verify')} disabled={busyId === report.id}>{busyId === report.id ? 'Saving…' : 'Verify / keep photo'}</button>
+              <button className="danger" onClick={() => review(report, 'remove')} disabled={busyId === report.id}>{busyId === report.id ? 'Saving…' : 'Deny / remove photo'}</button>
+            </div>}
+          </div>
+        </article>)}</div>}
+    </section>
+    <section className="admin-section">
+      <div className="section-title"><h2>Member directory</h2><span className="muted">Newest 100 accounts</span></div>
+      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead><tbody>{users.map(u => <tr key={u.id}><td>{u.name}</td><td>{u.email}</td><td>{u.role}</td><td>{u.account_status}</td></tr>)}</tbody></table></div>
+    </section>
+  </>;
 }
 
 const relativeTimeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
