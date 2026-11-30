@@ -51,6 +51,14 @@ async function insertCheckIn(goalId, localDate, submittedAt) {
     [id, goalId, photoId, localDate, submittedAt]);
   return id;
 }
+// Releases a goal's stake the way the PBI-7 job does: both columns in one statement.
+async function release(goalId, releasedAt = new Date().toISOString(), missedDate = '2026-01-01') {
+  await db.query('UPDATE goals SET stake_released_at = $2, stake_missed_date = $3 WHERE id = $1', [goalId, releasedAt, missedDate]);
+}
+async function assertUnreleased(goalId) {
+  const { rows: [row] } = await db.query('SELECT stake_released_at, stake_missed_date FROM goals WHERE id = $1', [goalId]);
+  assert.deepEqual(row, { stake_released_at: null, stake_missed_date: null });
+}
 async function feedIds(who, cursor) {
   const req = who.client.get('/api/feed');
   const { body } = await (cursor ? req.query({ cursor }) : req).expect(200);
@@ -91,19 +99,21 @@ test('an accepted friend can retrieve a check-in photo, in either friendship dir
   await connor.client.get(`/api/photos/${checkInPhotoId}`).expect(200);
 });
 
-test('an accepted friend can never retrieve a stake photo', async () => {
+test('an accepted friend can never retrieve an unreleased stake photo', async () => {
   const miguel = await member('Miguel', 'miguel@example.com');
   const ronin = await member('Ronin', 'ronin@example.com');
   const connor = await member('Connor', 'connor@example.com');
   await befriend(miguel, ronin);
   await befriend(connor, miguel);
-  const { stakePhotoId } = await checkedInGoal(miguel);
+  const { goal: active, stakePhotoId } = await checkedInGoal(miguel);
+  await assertUnreleased(active.id);
   await ronin.client.get(`/api/photos/${stakePhotoId}`).expect(404);
   await connor.client.get(`/api/photos/${stakePhotoId}`).expect(404);
   // Nor while the goal is still a draft, before any check-in exists.
   const { body: { goal } } = await post(miguel.client, '/api/goals')
     .send({ title: 'Draft', frequency: 'daily', deadlineTime: '23:00', timezone: 'UTC' }).expect(201);
   const draftStake = await post(miguel.client, `/api/goals/${goal.id}/stake`).attach('photo', image, 'stake.png').expect(201);
+  await assertUnreleased(goal.id);
   await ronin.client.get(`/api/photos/${draftStake.body.photo.id}`).expect(404);
 });
 
@@ -159,14 +169,83 @@ test('strangers, administrators, and friends of friends get 404 for every photo'
   await request(app).get(`/api/photos/${stakePhotoId}`).expect(401);
 });
 
-test('an administrator who is a friend still cannot retrieve a stake photo', async () => {
+test('an administrator who is a friend still cannot retrieve an unreleased stake photo', async () => {
   const miguel = await member('Miguel', 'miguel@example.com');
   const admin = await member('Admin', 'admin@example.com');
   await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.id]);
   await befriend(miguel, admin);
-  const { stakePhotoId, checkInPhotoId } = await checkedInGoal(miguel);
+  const { goal, stakePhotoId, checkInPhotoId } = await checkedInGoal(miguel);
+  await assertUnreleased(goal.id);
   await admin.client.get(`/api/photos/${stakePhotoId}`).expect(404);
   await admin.client.get(`/api/photos/${checkInPhotoId}`).expect(200);
+});
+
+// Released stakes. Release makes a stake visible to accepted friends, under the
+// same conditions as check-in photos, and to no one else.
+
+test('an accepted friend can retrieve a released stake photo, in either friendship direction', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const ronin = await member('Ronin', 'ronin@example.com');
+  const connor = await member('Connor', 'connor@example.com');
+  await befriend(miguel, ronin);
+  await befriend(connor, miguel);
+  const { goal, stakePhotoId } = await checkedInGoal(miguel);
+  await release(goal.id);
+  await ronin.client.get(`/api/photos/${stakePhotoId}`).expect(200).expect('Content-Type', /image\/webp/);
+  await connor.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+  await miguel.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+});
+
+test('an administrator who is a friend can retrieve a released stake photo, as a friend', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const admin = await member('Admin', 'admin@example.com');
+  await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.id]);
+  await befriend(miguel, admin);
+  const { goal, stakePhotoId, checkInPhotoId } = await checkedInGoal(miguel);
+  await release(goal.id);
+  await admin.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+  await admin.client.get(`/api/photos/${checkInPhotoId}`).expect(200);
+});
+
+test('a released stake photo is still 404 for strangers, non-friend administrators, and friends of friends, and 401 when logged out', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const ronin = await member('Ronin', 'ronin@example.com');
+  const stranger = await member('Stranger', 'stranger@example.com');
+  const admin = await member('Admin', 'admin@example.com');
+  await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.id]);
+  await befriend(miguel, ronin);
+  await befriend(ronin, stranger);
+  const { goal, stakePhotoId } = await checkedInGoal(miguel);
+  await release(goal.id);
+  await ronin.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+  for (const viewer of [stranger, admin]) await viewer.client.get(`/api/photos/${stakePhotoId}`).expect(404);
+  await request(app).get(`/api/photos/${stakePhotoId}`).expect(401);
+  const forbidden = await stranger.client.get(`/api/photos/${stakePhotoId}`).expect(404);
+  const missing = await stranger.client.get(`/api/photos/${randomUUID()}`).expect(404);
+  assert.deepEqual(forbidden.body, missing.body);
+});
+
+test('a released stake photo is hidden from pending and declined requests, and once its owner is banned', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const ronin = await member('Ronin', 'ronin@example.com');
+  const pending = await member('Pending', 'pending@example.com');
+  const declined = await member('Declined', 'declined@example.com');
+  await befriend(miguel, ronin);
+  await post(pending.client, '/api/friends/requests').send({ addresseeId: miguel.id }).expect(201);
+  const toDeclined = await post(miguel.client, '/api/friends/requests').send({ addresseeId: declined.id }).expect(201);
+  await post(declined.client, `/api/friends/requests/${toDeclined.body.request.id}/decline`).expect(200);
+  const { goal, stakePhotoId } = await checkedInGoal(miguel);
+  await release(goal.id);
+  for (const viewer of [pending, declined]) await viewer.client.get(`/api/photos/${stakePhotoId}`).expect(404);
+  await ronin.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+  // A released draft cannot arise through the API; its stake must still stay private.
+  const { body: { goal: draft } } = await post(miguel.client, '/api/goals')
+    .send({ title: 'Draft', frequency: 'daily', deadlineTime: '23:00', timezone: 'UTC' }).expect(201);
+  const draftStake = await post(miguel.client, `/api/goals/${draft.id}/stake`).attach('photo', image, 'stake.png').expect(201);
+  await release(draft.id);
+  await ronin.client.get(`/api/photos/${draftStake.body.photo.id}`).expect(404);
+  await db.query("UPDATE users SET account_status = 'banned' WHERE id = $1", [miguel.id]);
+  await ronin.client.get(`/api/photos/${stakePhotoId}`).expect(404);
 });
 
 test('a banned owner’s check-in photos are hidden from friends, and a banned viewer is logged out', async () => {
@@ -200,7 +279,7 @@ test('the feed shows accepted friends’ check-ins with no email or stake photo'
   const { goal, stakePhotoId, checkIn } = await checkedInGoal(ronin, 'Read 20 pages');
   const res = await miguel.client.get('/api/feed').expect(200);
   assert.deepEqual(res.body, {
-    items: [{ id: checkIn.id, local_date: checkIn.local_date, submitted_at: checkIn.submitted_at, photo_id: checkIn.photo_id,
+    items: [{ kind: 'checkin', id: checkIn.id, local_date: checkIn.local_date, submitted_at: checkIn.submitted_at, photo_id: checkIn.photo_id,
       goal: { id: goal.id, title: 'Read 20 pages' }, friend: { id: ronin.id, name: 'Ronin' } }],
     nextCursor: null,
   });
@@ -229,6 +308,50 @@ test('the feed excludes the caller, strangers, pending and declined requests, ba
     .send({ title: 'Draft', frequency: 'daily', deadlineTime: '23:00', timezone: 'UTC' }).expect(201);
   await insertCheckIn(draft.id, '2026-01-01', '2026-01-01T12:00:00Z');
   assert.deepEqual((await feedIds(miguel)).ids, [expected]);
+});
+
+test('a released stake appears in a friend’s feed with its missed date and no email', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const ronin = await member('Ronin', 'ronin@example.com');
+  await befriend(miguel, ronin);
+  const { goal, stakePhotoId, checkIn } = await checkedInGoal(ronin, 'Read 20 pages');
+  await release(goal.id, '2099-01-01T00:00:00.000001Z', '2098-12-31');
+  const res = await miguel.client.get('/api/feed').expect(200);
+  const { rows: [{ released_at: releasedAt }] } = await db.query('SELECT stake_released_at AS released_at FROM goals WHERE id = $1', [goal.id]);
+  assert.deepEqual(JSON.parse(res.text).items, [
+    { kind: 'release', id: goal.id, released_at: releasedAt.toISOString(), stake_missed_date: '2098-12-31', photo_id: stakePhotoId,
+      goal: { id: goal.id, title: 'Read 20 pages' }, friend: { id: ronin.id, name: 'Ronin' } },
+    { kind: 'checkin', id: checkIn.id, local_date: checkIn.local_date, submitted_at: checkIn.submitted_at, photo_id: checkIn.photo_id,
+      goal: { id: goal.id, title: 'Read 20 pages' }, friend: { id: ronin.id, name: 'Ronin' } },
+  ]);
+  assert.equal(res.body.nextCursor, null);
+  assert.doesNotMatch(res.text, /@/);
+  await miguel.client.get(`/api/photos/${stakePhotoId}`).expect(200);
+});
+
+test('unreleased stakes, and releases the feed would hide as check-ins, never appear', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const friend = await member('Friend', 'friend@example.com');
+  const pending = await member('Pending', 'pending@example.com');
+  const stranger = await member('Stranger', 'stranger@example.com');
+  const banned = await member('Banned', 'banned@example.com');
+  await befriend(miguel, friend);
+  await befriend(banned, miguel);
+  await post(pending.client, '/api/friends/requests').send({ addresseeId: miguel.id }).expect(201);
+  const unreleased = await checkedInGoal(friend);
+  await assertUnreleased(unreleased.goal.id);
+  // Released, but by the caller, a pending requester, a stranger, or a banned owner.
+  for (const who of [miguel, pending, stranger, banned]) await release((await checkedInGoal(who)).goal.id);
+  await db.query("UPDATE users SET account_status = 'banned' WHERE id = $1", [banned.id]);
+  // A released draft cannot arise through the API; the feed must still ignore it.
+  const { body: { goal: draft } } = await post(friend.client, '/api/goals')
+    .send({ title: 'Draft', frequency: 'daily', deadlineTime: '23:00', timezone: 'UTC' }).expect(201);
+  await post(friend.client, `/api/goals/${draft.id}/stake`).attach('photo', image, 'stake.png').expect(201);
+  await release(draft.id);
+  const { ids, body } = await feedIds(miguel);
+  assert.deepEqual(ids, [unreleased.checkIn.id]);
+  assert.ok(body.items.every(item => item.kind === 'checkin'));
+  assert.ok(!JSON.stringify(body).includes(unreleased.stakePhotoId));
 });
 
 test('a member with no friends sees an empty feed', async () => {
@@ -294,6 +417,37 @@ test('pagination keeps microsecond order and breaks equal timestamps by id', asy
   const { rows } = await db.query('SELECT id FROM check_ins ORDER BY submitted_at DESC, id DESC');
   assert.deepEqual([...first.ids, ...rest.ids], rows.map(row => row.id));
   assert.equal(rest.nextCursor, null);
+});
+
+test('pagination keeps one order across interleaved check-ins and releases', async () => {
+  const miguel = await member('Miguel', 'miguel@example.com');
+  const ronin = await member('Ronin', 'ronin@example.com');
+  await befriend(miguel, ronin);
+  const { goal } = await checkedInGoal(ronin);
+  const released = [];
+  for (let i = 0; i < 6; i++) released.push((await checkedInGoal(ronin, `Goal ${i}`)).goal.id);
+  await db.query('DELETE FROM check_ins');
+  // Twenty check-ins 10µs apart, within one millisecond a JavaScript Date cannot split.
+  for (let i = 0; i < 20; i++) {
+    await insertCheckIn(goal.id, `2026-01-${String(i + 1).padStart(2, '0')}`, `2026-03-01 12:00:00.123${100 + i * 10}+00`);
+  }
+  // Releases between check-ins, two at exactly a check-in's timestamp, so id breaks
+  // the tie across kinds. Page 1 and page 2 each hold both kinds.
+  const releaseTimes = ['105', '195', '200', '250', '300'];
+  for (const [i, us] of releaseTimes.entries()) await release(released[i], `2026-03-01 12:00:00.123${us}+00`);
+  const { rows } = await db.query(`SELECT id FROM (
+      SELECT id, submitted_at AS at FROM check_ins
+      UNION ALL SELECT id, stake_released_at FROM goals WHERE stake_released_at IS NOT NULL) x
+    ORDER BY at DESC, id DESC`);
+  const first = await feedIds(miguel);
+  assert.equal(first.ids.length, 20);
+  assert.ok(first.nextCursor);
+  // A release arriving mid-scroll must not shift the next page.
+  await release(released[5], '2026-03-02T12:00:00Z');
+  const second = await feedIds(miguel, first.nextCursor);
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual([...first.ids, ...second.ids], rows.map(row => row.id));
+  for (const page of [first, second]) assert.deepEqual(new Set(page.body.items.map(item => item.kind)), new Set(['checkin', 'release']));
 });
 
 test('malformed cursors are rejected', async () => {

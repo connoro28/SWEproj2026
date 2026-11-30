@@ -270,9 +270,10 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
   const acceptedFriends = (a, b) => `EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'accepted'
     AND ((f.requester_id = ${a} AND f.addressee_id = ${b}) OR (f.requester_id = ${b} AND f.addressee_id = ${a})))`;
 
-  // A stake photo is private to its owner forever: not friends, not administrators.
-  // Accepted friends may see check-in photos, under exactly the conditions that put
-  // them in the feed. Everyone else gets 404, so a response never confirms a photo exists.
+  // A stake photo is private to its owner until it is released: not friends, not
+  // administrators. Accepted friends may see check-in photos, and released stakes,
+  // under exactly the conditions that put them in the feed. Everyone else gets 404,
+  // so a response never confirms a photo exists.
   app.get('/api/photos/:id', sessionUser, async (req, res) => {
     if (!uuid.test(req.params.id)) return fail(res, 404, 'Photo not found.');
     const { rows } = await db.query(`SELECT p.storage_key FROM photos p
@@ -281,6 +282,8 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
       WHERE p.id = $1 AND (
         g.owner_id = $2
         OR (p.kind = 'checkin' AND g.status = 'active' AND owner.account_status = 'active' AND ${acceptedFriends('$2', 'g.owner_id')})
+        OR (p.kind = 'stake' AND g.stake_released_at IS NOT NULL
+            AND g.status = 'active' AND owner.account_status = 'active' AND ${acceptedFriends('$2', 'g.owner_id')})
       )`, [req.params.id, req.user.id]);
     if (!rows.length) return fail(res, 404, 'Photo not found.');
     const bytes = await readFile(path.join(photosDir, rows[0].storage_key));
@@ -373,8 +376,9 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
     res.json({ friends: rows.map(memberSummary) });
   });
 
-  // The cursor is the last item's (submitted_at, id). submitted_at travels as text with
-  // microseconds: a JS Date keeps only milliseconds and would skip or repeat items.
+  // The cursor is the last item's (at, id): submitted_at for a check-in, stake_released_at
+  // for a release. at travels as text with microseconds: a JS Date keeps only
+  // milliseconds and would skip or repeat items.
   const feedPage = 20;
   const encodeCursor = (at, id) => Buffer.from(JSON.stringify({ at, id })).toString('base64url');
   function decodeCursor(cursor) {
@@ -394,21 +398,43 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
       after = typeof req.query.cursor === 'string' ? decodeCursor(req.query.cursor) : null;
       if (!after) return fail(res, 400, 'The feed position is not valid. Reload the feed.');
     }
-    const { rows } = await db.query(`SELECT c.id, to_char(c.local_date, 'YYYY-MM-DD') AS local_date, c.submitted_at, c.photo_id,
-        g.id AS goal_id, g.title AS goal_title, owner.id AS friend_id, owner.name AS friend_name,
-        to_char(c.submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
-      FROM check_ins c
-      JOIN goals g ON g.id = c.goal_id
-      JOIN users owner ON owner.id = g.owner_id
-      WHERE g.status = 'active' AND owner.account_status = 'active' AND owner.id <> $1
-        AND ${acceptedFriends('$1', 'owner.id')}
-        AND ($2::timestamptz IS NULL OR (c.submitted_at, c.id) < ($2::timestamptz, $3::uuid))
-      ORDER BY c.submitted_at DESC, c.id DESC LIMIT ${feedPage + 1}`, [req.user.id, after?.at ?? null, after?.id ?? null]);
+    // Check-ins sort on (submitted_at, id) and released stakes on (stake_released_at, id),
+    // both as (at, id). A release item's id is its goal's id: a goal releases at most once.
+    const { rows } = await db.query(`SELECT items.*,
+        to_char(items.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
+      FROM (
+        SELECT 'checkin' AS kind, c.id, c.submitted_at AS at, c.photo_id,
+          to_char(c.local_date, 'YYYY-MM-DD') AS local_date, NULL AS stake_missed_date,
+          g.id AS goal_id, g.title AS goal_title, owner.id AS friend_id, owner.name AS friend_name
+        FROM check_ins c
+        JOIN goals g ON g.id = c.goal_id
+        JOIN users owner ON owner.id = g.owner_id
+        WHERE g.status = 'active' AND owner.account_status = 'active' AND owner.id <> $1
+          AND ${acceptedFriends('$1', 'owner.id')}
+          AND ($2::timestamptz IS NULL OR (c.submitted_at, c.id) < ($2::timestamptz, $3::uuid))
+        UNION ALL
+        SELECT 'release', g.id, g.stake_released_at, p.id,
+          NULL, to_char(g.stake_missed_date, 'YYYY-MM-DD'),
+          g.id, g.title, owner.id, owner.name
+        FROM goals g
+        JOIN photos p ON p.goal_id = g.id AND p.kind = 'stake'
+        JOIN users owner ON owner.id = g.owner_id
+        WHERE g.stake_released_at IS NOT NULL
+          AND g.status = 'active' AND owner.account_status = 'active' AND owner.id <> $1
+          AND ${acceptedFriends('$1', 'owner.id')}
+          AND ($2::timestamptz IS NULL OR (g.stake_released_at, g.id) < ($2::timestamptz, $3::uuid))
+      ) items
+      ORDER BY at DESC, id DESC LIMIT ${feedPage + 1}`, [req.user.id, after?.at ?? null, after?.id ?? null]);
     const page = rows.slice(0, feedPage);
     const last = page.at(-1);
+    const goal = row => ({ id: row.goal_id, title: row.goal_title });
+    const friend = row => memberSummary({ id: row.friend_id, name: row.friend_name });
     res.json({
-      items: page.map(row => ({ id: row.id, local_date: row.local_date, submitted_at: row.submitted_at, photo_id: row.photo_id,
-        goal: { id: row.goal_id, title: row.goal_title }, friend: memberSummary({ id: row.friend_id, name: row.friend_name }) })),
+      items: page.map(row => row.kind === 'release'
+        ? { kind: 'release', id: row.id, released_at: row.at, stake_missed_date: row.stake_missed_date, photo_id: row.photo_id,
+            goal: goal(row), friend: friend(row) }
+        : { kind: 'checkin', id: row.id, local_date: row.local_date, submitted_at: row.at, photo_id: row.photo_id,
+            goal: goal(row), friend: friend(row) }),
       nextCursor: rows.length > feedPage ? encodeCursor(last.cursor_at, last.id) : null,
     });
   });
