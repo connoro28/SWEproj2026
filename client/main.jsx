@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -106,7 +106,7 @@ function Dashboard({ user, setUser }) {
     catch (e) { setError(e.message); }
   }
   return <div className="app-shell">
-    <aside className="sidebar"><Brand /><nav><button className={view === 'goals' ? 'selected' : ''} onClick={() => setView('goals')}>My goals</button><button className={view === 'feed' ? 'selected' : ''} onClick={() => setView('feed')}>Feed</button><button className={view === 'account' ? 'selected' : ''} onClick={() => setView('account')}>My account</button>{user.role === 'admin' && <button className={view === 'admin' ? 'selected' : ''} onClick={showAdmin}>Administration</button>}</nav><div className="sidebar-bottom"><div className="profile"><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><div><strong>{user.name}</strong><small>{user.role === 'admin' ? 'Administrator' : 'Member'}</small></div></div><button className="logout" onClick={logout} disabled={busy}>Log out</button></div></aside>
+    <aside className="sidebar"><Brand /><nav><button className={view === 'goals' ? 'selected' : ''} onClick={() => setView('goals')}>My goals</button><button className={view === 'feed' ? 'selected' : ''} onClick={() => setView('feed')}>Feed</button><button className={view === 'friends' ? 'selected' : ''} onClick={() => setView('friends')}>Friends</button><button className={view === 'account' ? 'selected' : ''} onClick={() => setView('account')}>My account</button>{user.role === 'admin' && <button className={view === 'admin' ? 'selected' : ''} onClick={showAdmin}>Administration</button>}</nav><div className="sidebar-bottom"><div className="profile"><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><div><strong>{user.name}</strong><small>{user.role === 'admin' ? 'Administrator' : 'Member'}</small></div></div><button className="logout" onClick={logout} disabled={busy}>Log out</button></div></aside>
     <main className="workspace">
       {error && <p role="alert" className="error">{error} <button className="text-button" onClick={reload}>Retry</button></p>}
       {view === 'goals' && <><div className="page-heading"><div><h1>My goals</h1><p className="muted">Create goals and add a private stake photo.</p></div><button className="primary" onClick={() => { setCreating(!creating); setNotice(''); }}>{creating ? 'Close form' : 'New goal'}</button></div>
@@ -116,7 +116,8 @@ function Dashboard({ user, setUser }) {
         <div className="section-title"><h2>Saved goals</h2></div>
         {loading ? <p role="status">Loading your goals…</p> : goals.length ? <div className="goal-grid">{goals.map(goal => <GoalCard key={goal.id} goal={goal} onChanged={reload} />)}</div> : <section className="empty"><h2>No goals yet</h2><p>Create a goal to get started.</p><button className="secondary" onClick={() => setCreating(true)}>Create your first goal</button></section>}
         <p className="build-note">Goals are saved as drafts and can be activated once they have a stake photo. Active goals take one photo check-in per day, which your friends see in their feed. Stake photos stay private unless you miss your deadline.</p></>}
-      {view === 'feed' && <Feed onSignedOut={() => setUser(null)} />}
+      {view === 'feed' && <Feed onSignedOut={() => setUser(null)} onFindFriends={() => setView('friends')} />}
+      {view === 'friends' && <Friends onSignedOut={() => setUser(null)} />}
       {view === 'account' && <><div className="page-heading"><div><h1>My account</h1></div></div><section className="account-card"><dl><dt>Name</dt><dd>{user.name}</dd><dt>Email</dt><dd>{user.email}</dd><dt>Account type</dt><dd>{user.role}</dd></dl><p className="muted">Your private stake photos are visible only to you.</p></section></>}
       {view === 'admin' && <AdminPanel users={users} />}
     </main>
@@ -226,7 +227,7 @@ function FeedItem({ item }) {
     <ReportPhoto photoId={item.photo_id} /></article>;
 }
 
-function Feed({ onSignedOut }) {
+function Feed({ onSignedOut, onFindFriends }) {
   const [items, setItems] = useState([]);
   const [nextCursor, setNextCursor] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -246,8 +247,111 @@ function Feed({ onSignedOut }) {
     {error && <p role="alert" className="error">{error} <button className="text-button" onClick={() => load(items.length ? nextCursor : undefined)}>Retry</button></p>}
     {items.length ? <div className="feed">{items.map(item => <FeedItem key={`${item.kind}-${item.id}`} item={item} />)}</div>
       : loading ? <p role="status">Loading your feed…</p>
-      : !error && <section className="empty"><h2>Nothing in your feed yet</h2><p>When your friends check in on their goals, their photos appear here. Add friends to start seeing their progress.</p></section>}
+      : !error && <section className="empty"><h2>Nothing in your feed yet</h2><p>When your friends check in on their goals, their photos appear here. Find people on the Friends page to start seeing their progress.</p><button className="secondary" onClick={onFindFriends}>Find friends</button></section>}
     {nextCursor && <button className="secondary wide feed-more" onClick={() => load(nextCursor)} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button>}</>;
+}
+
+function Friends({ onSignedOut }) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState([]);
+  const [searching, setSearching] = useState(false);
+  const [requests, setRequests] = useState({ incoming: [], outgoing: [] });
+  const [friends, setFriends] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  // The user id or request id whose action is in flight.
+  const [busyId, setBusyId] = useState(null);
+  // The search term the results should match, so a slow response for an older term is dropped.
+  const currentTerm = useRef('');
+  const term = query.trim();
+
+  function handle(e) { if (e.status === 401) onSignedOut(); else setError(e.message); }
+
+  async function loadLists() {
+    try {
+      const [requestResult, friendResult] = await Promise.all([api('/friends/requests'), api('/friends')]);
+      setRequests(requestResult);
+      setFriends(friendResult.friends);
+    }
+    catch (e) { handle(e); }
+    finally { setLoading(false); }
+  }
+
+  async function search(q) {
+    if (q.length < 2) return;
+    setSearching(true);
+    try {
+      const result = await api(`/users/search?q=${encodeURIComponent(q)}`);
+      if (currentTerm.current === q) setResults(result.users);
+    }
+    catch (e) { if (currentTerm.current === q) handle(e); }
+    finally { if (currentTerm.current === q) setSearching(false); }
+  }
+
+  useEffect(() => { loadLists(); }, []);
+  useEffect(() => {
+    currentTerm.current = term;
+    if (term.length < 2) { setResults([]); setSearching(false); return; }
+    const timer = setTimeout(() => search(term), 300);
+    return () => clearTimeout(timer);
+  }, [term]);
+
+  function retry() { setError(''); setLoading(true); return Promise.all([loadLists(), search(currentTerm.current)]); }
+
+  async function act(id, request, message) {
+    setBusyId(id); setError(''); setNotice('');
+    try { await request(); setNotice(message); }
+    catch (e) { handle(e); }
+    // Refresh either way: a refused action usually means the relationship changed elsewhere.
+    finally { await Promise.all([loadLists(), search(currentTerm.current)]); setBusyId(null); }
+  }
+  const sendRequest = member => act(member.id, () => api('/friends/requests', { method: 'POST', body: { addresseeId: member.id } }), `Friend request sent to ${member.name}.`);
+  const respond = (request, action) => act(request.id, () => api(`/friends/requests/${request.id}/${action}`, { method: 'POST' }),
+    action === 'accept' ? `You and ${request.user.name} are now friends.` : `Declined ${request.user.name}'s request.`);
+
+  function resultControl(member) {
+    if (member.relationship === 'none') return <button className="secondary" onClick={() => sendRequest(member)} disabled={busyId === member.id}>{busyId === member.id ? 'Sending…' : 'Add friend'}</button>;
+    if (member.relationship === 'pending_outgoing') return <button className="secondary" disabled>Request sent</button>;
+    if (member.relationship === 'friends') return <button className="secondary" disabled>Friends</button>;
+    const incoming = requests.incoming.find(request => request.user.id === member.id);
+    // The requests list can lag a search result by a moment; it catches up on the next refresh.
+    return <button className="primary" onClick={() => respond(incoming, 'accept')} disabled={!incoming || busyId === incoming.id}>{incoming && busyId === incoming.id ? 'Saving…' : 'Accept'}</button>;
+  }
+
+  return <>
+    <div className="page-heading"><div><h1>Friends</h1><p className="muted">Friends see your check-ins in their feed, and you see theirs.</p></div></div>
+    {error && <p role="alert" className="error">{error} <button className="text-button" onClick={retry}>Retry</button></p>}
+    {notice && <p className="success" role="status">{notice}</p>}
+
+    <section className="friends-section">
+      <div className="section-title"><h2>Find friends</h2></div>
+      <label>Search by name<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Start typing a name" maxLength={254} autoComplete="off" /></label>
+      {term.length < 2 ? <p className="field-help">Enter at least 2 characters to search.</p>
+        : searching && !results.length ? <p role="status">Searching…</p>
+        : results.length ? <ul className="member-list">{results.map(member => <li key={member.id}><strong>{member.name}</strong>{resultControl(member)}</li>)}</ul>
+        : <p className="muted">No members match “{term}”.</p>}
+    </section>
+
+    <section className="friends-section">
+      <div className="section-title"><h2>Requests</h2></div>
+      {loading ? <p role="status">Loading requests…</p>
+        : !requests.incoming.length && !requests.outgoing.length ? <section className="empty"><h2>No pending requests</h2><p>Friend requests you send or receive appear here.</p></section>
+        : <ul className="member-list">
+          {requests.incoming.map(request => <li key={request.id}><strong>{request.user.name}</strong><div className="member-actions">
+            <button className="primary" onClick={() => respond(request, 'accept')} disabled={busyId === request.id}>{busyId === request.id ? 'Saving…' : 'Accept'}</button>
+            <button className="secondary" onClick={() => respond(request, 'decline')} disabled={busyId === request.id}>{busyId === request.id ? 'Saving…' : 'Decline'}</button></div></li>)}
+          {requests.outgoing.map(request => <li key={request.id}><strong>{request.user.name}</strong><span className="muted">Pending</span></li>)}
+        </ul>}
+    </section>
+
+    <section className="friends-section">
+      <div className="section-title"><h2>My friends</h2></div>
+      {loading ? <p role="status">Loading friends…</p>
+        : friends.length ? <ul className="member-list">{friends.map(friend => <li key={friend.id}><strong>{friend.name}</strong></li>)}</ul>
+        : <section className="empty"><h2>No friends yet</h2><p>Search for people by name above and send them a friend request.</p></section>}
+    </section>
+  </>;
 }
 
 function GoalCard({ goal, onChanged }) {
