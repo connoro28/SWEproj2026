@@ -37,9 +37,11 @@ function validTimeZone(zone) {
   try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); return true; } catch { return false; }
 }
 
-export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', production = false, serveFrontend = production }) {
+export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', production = false, serveFrontend = production, trustProxyHops = 0 }) {
   const app = express();
   const photosDir = path.resolve(uploadDir);
+  if (!Number.isSafeInteger(trustProxyHops) || trustProxyHops < 0) throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
+  if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
   app.disable('x-powered-by');
   app.use(helmet({ strictTransportSecurity: production ? undefined : false }));
   app.use(express.json({ limit: '16kb' }));
