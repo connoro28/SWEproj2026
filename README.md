@@ -1,8 +1,8 @@
 # Stake
 
-Stake is a social accountability app built by Productivity Masters for CEN3031. This repository now contains the first runnable implementation of the PERN stack: PostgreSQL, Express, React, and Node.js.
+Stake is a social accountability app built by Productivity Masters for CEN3031. Its stack is React with Vite for the client, Node.js with Express for the API, and PostgreSQL for persistent data. The local preview and default automated tests use PGlite, an embedded PostgreSQL-compatible database.
 
-**Implemented:** registration, login/logout, member/admin access, scheduled goals (daily or weekly, with a deadline time and time zone), private stake photo uploads, goal activation, daily photo check-ins, friend requests (API only), and a friends' check-in feed, with automated tests. **Planned:** projects/collaborators, the friends interface, reminders, moderation, and scheduled stake release. No photos are automatically released in this version.
+**Implemented:** registration, login/logout, member/admin access, scheduled goals, private stake photo uploads, goal activation, photo check-ins, friend requests (API only), a friends' feed, automatic stake release after missed deadlines, and photo reporting. Users can report feed-visible check-ins and released stakes for explicit material, self-harm, offensive content, or content not contributing to the goal. **Planned:** projects/collaborators, the friends interface, reminders, and the administrator report-review workflow.
 
 ## Run locally
 
@@ -34,7 +34,7 @@ Open **http://localhost:5173**. Vite serves the React interface and forwards `/a
 
 The Compose credentials in `.env.example` are for this local database only. Docker exposes PostgreSQL on localhost port **5433** (the container uses 5432), avoiding conflicts with a separately installed PostgreSQL service. The database port and API bind to loopback. If using PostgreSQL installed separately instead of Docker, create a database and set `DATABASE_URL` to its connection string and port, then run the migration.
 
-`npm run db:migrate` applies the numbered SQL files in `server/migrations/` in filename order and records each one in a `schema_migrations` table, so every file runs exactly once per database and rerunning the command only applies files it has not seen. Each file runs in a single transaction: a failing migration leaves no partial changes and is not recorded. `001_initial.sql` creates users, sessions, goals, and photos; `002_goal_scheduling.sql` adds goal schedules and activation. Neither erases data.
+`npm run db:migrate` applies the numbered SQL files in `server/migrations/` in filename order and records each one in a `schema_migrations` table, so every file runs exactly once per database and rerunning the command only applies files it has not seen. Each file runs in a single transaction: a failing migration leaves no partial changes and is not recorded. The migrations create the account, goal, friendship, check-in, stake-release, photo-storage, and photo-report schema.
 
 **Never edit a migration that has been committed or run anywhere.** Databases that already applied it will not run it again, so edits silently diverge. Put every schema change in a new, next-numbered file instead; see `server/migrations/README.md`.
 
@@ -47,7 +47,7 @@ npm test
 npm run build
 ```
 
-Tests use embedded PostgreSQL by default, with a separate temporary photo directory for each test. They cover authentication, role restrictions, invalid input, session expiry and logout, goal ownership, schedule validation, activation rules, image formats/size, private retrieval, and duplicate upload cleanup.
+Tests use embedded PostgreSQL by default, with a separate temporary photo directory for each test. They cover authentication, role restrictions, invalid input, session expiry and logout, goal ownership, schedule validation, activation rules, image formats/size, photo access, and duplicate upload cleanup.
 
 To run against a real PostgreSQL server, set `TEST_DATABASE_URL` to a **dedicated disposable test database**, then run `npm test`. The test suite truncates its application tables before each test. Never use your development or production database as the test database.
 
@@ -61,7 +61,7 @@ Everyone registers as a member. The client cannot choose an admin role. Against 
 npm run admin -- existing-user@example.com
 ```
 
-The account then sees the administrator directory. This command uses `DATABASE_URL`, not the embedded preview database. Content moderation and banning screens have not been implemented. Existing banned accounts are denied login and protected API access.
+The account then sees the administrator directory. This command uses `DATABASE_URL`, not the embedded preview database. The administrator report-review workflow and moderation actions have not been implemented. Existing banned accounts are denied login and protected API access.
 
 ## API
 
@@ -78,8 +78,9 @@ State-changing requests require `X-Stake-Request: 1`. If an Origin header is pre
 | POST | `/api/goals/:id/stake` | Uploads one private stake for an owned goal; multipart field `photo` |
 | POST | `/api/goals/:id/activate` | Activates an owned draft goal that has a stake photo; returns the goal |
 | GET / POST | `/api/goals/:id/check-ins` | Lists an owned goal's check-ins newest first with `progress` (`todayDone`, `thisWeekCount`, `target`, `canCheckInNow`) / submits today's photo check-in; multipart field `photo` |
-| GET | `/api/photos/:id` | Retrieves a photo for its owner; accepted friends may retrieve check-in photos only, never stakes. Everyone else gets 404 |
-| GET | `/api/feed?cursor=` | Lists accepted friends' check-ins on active goals, newest first, 20 per page, with `nextCursor` (null on the last page) |
+| GET | `/api/photos/:id` | Retrieves a photo for its owner; accepted friends may retrieve check-in photos and released stakes on active goals. Everyone else gets 404 |
+| POST | `/api/photos/:id/reports` | Reports a feed-visible check-in or released stake; JSON body `{ reason }`, one report per user per photo |
+| GET | `/api/feed?cursor=` | Lists accepted friends' check-ins and released stakes on active goals, newest first, 20 per page, with `nextCursor` (null on the last page) |
 | GET | `/api/users/search?q=` | Finds up to 20 other active members by name prefix or exact email; `q` needs at least 2 characters. Returns `id`, `name`, and `relationship` (`none`, `pending_outgoing`, `pending_incoming`, `friends`), never email |
 | GET / POST | `/api/friends/requests` | Lists pending requests as `{ incoming, outgoing }` / sends a request; body `{ addresseeId }` |
 | POST | `/api/friends/requests/:id/accept` | Accepts a pending request; addressee only |
@@ -109,7 +110,7 @@ Sending a friend request returns 400 for yourself, 404 for a missing or banned a
 
 ### Photo privacy
 
-**A stake photo is private to its owner, forever.** No friend and no administrator can retrieve it. Check-in photos are visible to the owner and to members with an *accepted* friendship with the owner, as long as the owner's account and the goal are active; these are the same conditions that put a check-in in the feed. Pending and declined requests grant nothing. Every refused photo request returns 404, exactly like a photo that does not exist. The rule lives in one SQL query in `GET /api/photos/:id`; `server/test/feed.test.js` holds the authorization tests.
+Unreleased stake photos are private to their owner. Check-in photos and released stake photos are visible to accepted friends while the goal and owner's account are active; these are the photos shown in the feed. Pending and declined requests grant nothing. Every refused photo request returns 404, exactly like a photo that does not exist. The rule lives in `GET /api/photos/:id`. Signed-in friends can report feed-visible photos using one of four reasons: `explicit_material`, `self_harm`, `offensive`, or `not_contributing_to_goal`. Reports are unique per reporter and photo; a duplicate returns 409. Private unreleased stakes cannot be reported. Admin review is a separate planned feature.
 
 The feed uses a cursor (the last item's `submitted_at` with microseconds, and its id) rather than an offset, so items are not skipped or repeated when new check-ins arrive while someone scrolls.
 
@@ -123,7 +124,7 @@ These are settled team decisions:
 - **Deadlines apply per day.** This includes weekly goals: "3 times per week by 9:00 PM" means check-ins on three separate days, each submitted by 9:00 PM in the goal's time zone. A goal accepts at most one check-in per local day, and once the deadline time passes that day is closed. Weeks start on Monday in the goal's time zone.
 - **A stake is required to activate.** A goal cannot be activated without a stake photo, as specified in the architecture document. This is the core product rule.
 
-Stake release is not built yet; activation records `activated_at` for it to start from. Drafts created before migration `002_goal_scheduling` have no schedule and cannot be activated.
+Stake release runs after an active goal misses its deadline. Drafts created before migration `002_goal_scheduling` have no schedule and cannot be activated.
 
 ### Removing users and their photos
 
