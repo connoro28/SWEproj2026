@@ -20,6 +20,12 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 *
 const fail = (res, status, message) => res.status(status).json({ error: message });
 const deadlinePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
 const timeZones = new Set(Intl.supportedValuesOf('timeZone'));
+const photoReportReasons = new Set([
+  'explicit_material',
+  'self_harm',
+  'offensive',
+  'not_contributing_to_goal',
+]);
 // supportedValuesOf lists only canonical names, but browsers also report valid
 // IANA aliases (UTC, Asia/Kolkata, Europe/Kyiv), so fall back to asking Intl.
 // The name pattern rejects UTC offsets such as +05:00, which Intl also accepts.
@@ -289,6 +295,47 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
     const bytes = await readFile(path.join(photosDir, rows[0].storage_key));
     res.type('webp').send(bytes);
   });
+
+  app.post('/api/photos/:id/reports', sessionUser, async (req, res) => {
+  if (!uuid.test(req.params.id)) return fail(res, 404, 'Photo not found.');
+
+  const { reason } = req.body ?? {};
+  if (!photoReportReasons.has(reason)) {
+    return fail(res, 400, 'Choose a valid reason for reporting this photo.');
+  }
+
+  const { rows: visiblePhotos } = await db.query(`SELECT p.id
+    FROM photos p
+    JOIN goals g ON g.id = p.goal_id
+    JOIN users owner ON owner.id = g.owner_id
+    WHERE p.id = $1
+      AND g.owner_id <> $2
+      AND g.status = 'active'
+      AND owner.account_status = 'active'
+      AND ${acceptedFriends('$2', 'g.owner_id')}
+      AND (
+        (p.kind = 'checkin' AND EXISTS (
+          SELECT 1 FROM check_ins c WHERE c.photo_id = p.id
+        ))
+        OR (p.kind = 'stake' AND g.stake_released_at IS NOT NULL)
+      )`, [req.params.id, req.user.id]);
+
+  // Return the same response for a missing or inaccessible photo.
+  if (!visiblePhotos.length) return fail(res, 404, 'Photo not found.');
+
+  const { rows: reports } = await db.query(`INSERT INTO photo_reports
+      (id, photo_id, reporter_id, reason)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (photo_id, reporter_id) DO NOTHING
+    RETURNING id, photo_id, reason, status, created_at`,
+  [randomUUID(), req.params.id, req.user.id, reason]);
+
+  if (!reports.length) {
+    return fail(res, 409, 'You have already reported this photo.');
+  }
+
+  res.status(201).json({ report: reports[0] });
+});
 
   // A friendship row's other member, seen from the caller ($1).
   const otherMember = `JOIN users u ON u.id = CASE WHEN f.requester_id = $1 THEN f.addressee_id ELSE f.requester_id END

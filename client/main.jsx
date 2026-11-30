@@ -141,9 +141,11 @@ function calendarDate(value) {
 function FeedItem({ item }) {
   const release = item.kind === 'release';
   const at = release ? item.released_at : item.submitted_at;
+
   return <article className="feed-item"><div className="feed-meta"><strong>{item.friend.name}</strong><time dateTime={at} title={new Date(at).toLocaleString()}>{relativeTime(at)}</time></div>
     <p className="feed-goal">{release ? <>Missed {item.goal.title} on <time dateTime={item.stake_missed_date}>{calendarDate(item.stake_missed_date)}</time>, so their stake was released.</> : item.goal.title}</p>
-    <img className="feed-photo" src={`/api/photos/${item.photo_id}`} alt={release ? `${item.friend.name}'s released stake for ${item.goal.title}` : `${item.friend.name}'s check-in for ${item.goal.title}`} loading="lazy" /></article>;
+    <img className="feed-photo" src={`/api/photos/${item.photo_id}`} alt={release ? `${item.friend.name}'s released stake for ${item.goal.title}` : `${item.friend.name}'s check-in for ${item.goal.title}`} loading="lazy" />
+    <ReportPhoto photoId={item.photo_id} /></article>;
 }
 
 function Feed({ onSignedOut }) {
@@ -217,5 +219,54 @@ function CheckInPanel({ goal }) {
       : <p className="field-help activate-help">{progress.todayDone ? 'You can check in again tomorrow.' : `Today's deadline of ${formatDeadline(goal.deadline_time)} has passed. You can check in again tomorrow.`}</p>}
     {error && <p className="error" role="alert">{error}</p>}</div>;
 }
+function ReportPhoto({ photoId }) {
+  const [reason, setReason] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
 
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setMessage('');
+
+    try {
+      await api(`/photos/${photoId}/reports`, {
+        method: 'POST',
+        body: { reason },
+      });
+      setMessage('Report submitted. Thank you.');
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (message === 'Report submitted. Thank you.') {
+    return <p role="status">{message}</p>;
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <label>
+        Report this photo
+        <select
+          value={reason}
+          onChange={event => setReason(event.target.value)}
+          required
+        >
+          <option value="">Choose a reason</option>
+          <option value="explicit_material">Explicit Material</option>
+          <option value="self_harm">Self-harm</option>
+          <option value="offensive">Offensive</option>
+          <option value="not_contributing_to_goal">Not contributing to goal</option>
+        </select>
+      </label>
+      <button className="secondary" disabled={busy || !reason}>
+        {busy ? 'Submitting…' : 'Submit report'}
+      </button>
+      {message && <p role="alert">{message}</p>}
+    </form>
+  );
+}
 createRoot(document.getElementById('root')).render(<App />);
