@@ -2,7 +2,7 @@
 
 Stake is a social accountability app built by Productivity Masters for CEN3031. Its stack is React with Vite for the client, Node.js with Express for the API, and PostgreSQL for persistent data. The local preview and default automated tests use PGlite, an embedded PostgreSQL-compatible database.
 
-**Implemented:** registration, login/logout, member/admin access, scheduled goals, private stake photo uploads, goal activation, photo check-ins, friend requests (API only), a friends' feed, automatic stake release after missed deadlines, and photo reporting. Users can report feed-visible check-ins and released stakes for explicit material, self-harm, offensive content, or content not contributing to the goal. **Planned:** projects/collaborators, the friends interface, reminders, and the administrator report-review workflow.
+**Implemented:** registration, login/logout, member/admin access, scheduled goals, private stake photo uploads, goal activation, photo check-ins, friend requests (API only), a friends' feed, automatic stake release after missed deadlines, photo reporting, and an administrator report-review queue. Administrators can verify and keep reported photos or deny and remove them. **Planned:** projects/collaborators, the friends interface, and reminders.
 
 ## Run locally
 
@@ -47,7 +47,7 @@ npm test
 npm run build
 ```
 
-Tests use embedded PostgreSQL by default, with a separate temporary photo directory for each test. They cover authentication, role restrictions, invalid input, session expiry and logout, goal ownership, schedule validation, activation rules, image formats/size, photo access, and duplicate upload cleanup.
+Tests use embedded PostgreSQL by default, with a separate temporary photo directory for each test. They cover authentication, role restrictions, invalid input, session expiry and logout, goal ownership, schedule validation, activation rules, image formats/size, photo access and reporting, administrator review permissions, and deleted-photo cleanup.
 
 To run against a real PostgreSQL server, set `TEST_DATABASE_URL` to a **dedicated disposable test database**, then run `npm test`. The test suite truncates its application tables before each test. Never use your development or production database as the test database.
 
@@ -61,7 +61,7 @@ Everyone registers as a member. The client cannot choose an admin role. Against 
 npm run admin -- existing-user@example.com
 ```
 
-The account then sees the administrator directory. This command uses `DATABASE_URL`, not the embedded preview database. The administrator report-review workflow and moderation actions have not been implemented. Existing banned accounts are denied login and protected API access.
+The account then sees the administrator page, including the report-review queue and member directory. This command uses `DATABASE_URL`, not the embedded preview database. Administrators can review reports, keep a reported photo, or remove it and its associated check-in. Existing banned accounts are denied login and protected API access.
 
 ## API
 
@@ -80,6 +80,8 @@ State-changing requests require `X-Stake-Request: 1`. If an Origin header is pre
 | GET / POST | `/api/goals/:id/check-ins` | Lists an owned goal's check-ins newest first with `progress` (`todayDone`, `thisWeekCount`, `target`, `canCheckInNow`) / submits today's photo check-in; multipart field `photo` |
 | GET | `/api/photos/:id` | Retrieves a photo for its owner; accepted friends may retrieve check-in photos and released stakes on active goals. Everyone else gets 404 |
 | POST | `/api/photos/:id/reports` | Reports a feed-visible check-in or released stake; JSON body `{ reason }`, one report per user per photo |
+| GET | `/api/admin/photo-reports` | Lists reported photos and check-ins with review status; admins only |
+| POST | `/api/admin/photo-reports/:id/review` | Admins submit `{ action: "verify" }` to keep a photo or `{ action: "remove" }` to remove it and close reports for it |
 | GET | `/api/feed?cursor=` | Lists accepted friends' check-ins and released stakes on active goals, newest first, 20 per page, with `nextCursor` (null on the last page) |
 | GET | `/api/users/search?q=` | Finds up to 20 other active members by name prefix or exact email; `q` needs at least 2 characters. Returns `id`, `name`, and `relationship` (`none`, `pending_outgoing`, `pending_incoming`, `friends`), never email |
 | GET / POST | `/api/friends/requests` | Lists pending requests as `{ incoming, outgoing }` / sends a request; body `{ addresseeId }` |
@@ -110,7 +112,7 @@ Sending a friend request returns 400 for yourself, 404 for a missing or banned a
 
 ### Photo privacy
 
-Unreleased stake photos are private to their owner. Check-in photos and released stake photos are visible to accepted friends while the goal and owner's account are active; these are the photos shown in the feed. Pending and declined requests grant nothing. Every refused photo request returns 404, exactly like a photo that does not exist. The rule lives in `GET /api/photos/:id`. Signed-in friends can report feed-visible photos using one of four reasons: `explicit_material`, `self_harm`, `offensive`, or `not_contributing_to_goal`. Reports are unique per reporter and photo; a duplicate returns 409. Private unreleased stakes cannot be reported. Admin review is a separate planned feature.
+Unreleased stake photos are private to their owner. Check-in photos and released stake photos are visible to accepted friends while the goal and owner's account are active; these are the photos shown in the feed. Pending and declined requests grant nothing. Every refused photo request returns 404, exactly like a photo that does not exist. Administrators can view a photo only when it has a report, for review. Signed-in friends can report feed-visible photos using one of four reasons: `explicit_material`, `self_harm`, `offensive`, or `not_contributing_to_goal`. Reports are unique per reporter and photo; a duplicate returns 409. Admins can mark reports verified/kept or remove a photo; removing a check-in photo also removes its check-in row and queues its private file for cleanup.
 
 The feed uses a cursor (the last item's `submitted_at` with microseconds, and its id) rather than an offset, so items are not skipped or repeated when new check-ins arrive while someone scrolls.
 

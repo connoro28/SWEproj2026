@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { mkdir, writeFile, unlink, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { cleanupDeletedPhotos } from './photo-cleanup.js';
 
 const COOKIE = 'stake_session';
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -276,10 +277,8 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
   const acceptedFriends = (a, b) => `EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'accepted'
     AND ((f.requester_id = ${a} AND f.addressee_id = ${b}) OR (f.requester_id = ${b} AND f.addressee_id = ${a})))`;
 
-  // A stake photo is private to its owner until it is released: not friends, not
-  // administrators. Accepted friends may see check-in photos, and released stakes,
-  // under exactly the conditions that put them in the feed. Everyone else gets 404,
-  // so a response never confirms a photo exists.
+  // A stake photo is private to its owner until release. Admins can view only
+  // photos that have been reported, so they can review the report queue.
   app.get('/api/photos/:id', sessionUser, async (req, res) => {
     if (!uuid.test(req.params.id)) return fail(res, 404, 'Photo not found.');
     const { rows } = await db.query(`SELECT p.storage_key FROM photos p
@@ -290,7 +289,8 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
         OR (p.kind = 'checkin' AND g.status = 'active' AND owner.account_status = 'active' AND ${acceptedFriends('$2', 'g.owner_id')})
         OR (p.kind = 'stake' AND g.stake_released_at IS NOT NULL
             AND g.status = 'active' AND owner.account_status = 'active' AND ${acceptedFriends('$2', 'g.owner_id')})
-      )`, [req.params.id, req.user.id]);
+        OR ($3 AND EXISTS (SELECT 1 FROM photo_reports r WHERE r.photo_id = p.id))
+      )`, [req.params.id, req.user.id, req.user.role === 'admin']);
     if (!rows.length) return fail(res, 404, 'Photo not found.');
     const bytes = await readFile(path.join(photosDir, rows[0].storage_key));
     res.type('webp').send(bytes);
@@ -490,6 +490,68 @@ export function createApp({ db, uploadDir, appOrigin = 'http://localhost:5173', 
     if (req.user.role !== 'admin') return fail(res, 403, 'Administrator access is required.');
     const { rows } = await db.query('SELECT id, name, email, role, account_status FROM users ORDER BY created_at DESC LIMIT 100');
     res.json({ users: rows });
+  });
+
+  app.get('/api/admin/photo-reports', sessionUser, async (req, res) => {
+    if (req.user.role !== 'admin') return fail(res, 403, 'Administrator access is required.');
+    const { rows } = await db.query(`SELECT r.id, r.photo_id, r.reason, r.status, r.created_at,
+        r.reviewed_at, reporter.name AS reporter_name, owner.name AS owner_name,
+        p.kind AS photo_kind, g.title AS goal_title,
+        CASE WHEN c.local_date IS NULL THEN NULL ELSE to_char(c.local_date, 'YYYY-MM-DD') END AS checkin_date,
+        CASE WHEN g.stake_missed_date IS NULL THEN NULL ELSE to_char(g.stake_missed_date, 'YYYY-MM-DD') END AS stake_missed_date
+      FROM photo_reports r
+      JOIN users reporter ON reporter.id = r.reporter_id
+      LEFT JOIN photos p ON p.id = r.photo_id
+      LEFT JOIN goals g ON g.id = p.goal_id
+      LEFT JOIN users owner ON owner.id = g.owner_id
+      LEFT JOIN check_ins c ON c.photo_id = p.id
+      ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END, r.created_at DESC
+      LIMIT 100`);
+    res.json({ reports: rows });
+  });
+
+  app.post('/api/admin/photo-reports/:id/review', sessionUser, async (req, res) => {
+    if (req.user.role !== 'admin') return fail(res, 403, 'Administrator access is required.');
+    if (!uuid.test(req.params.id)) return fail(res, 404, 'Report not found.');
+    const { action } = req.body ?? {};
+    if (!['verify', 'remove'].includes(action)) return fail(res, 400, 'Choose verify or remove.');
+
+    // Use one checked-out PostgreSQL connection for the transaction. PGlite's
+    // single connection runs the same statements directly for automated tests.
+    let tx = db;
+    let release;
+    if (typeof db.connect === 'function') {
+      tx = await db.connect();
+      release = () => tx.release();
+    }
+    let photoId;
+    try {
+      await tx.query('BEGIN');
+      const { rows: [target] } = await tx.query(`SELECT photo_id FROM photo_reports
+        WHERE id = $1 AND status = 'open' AND photo_id IS NOT NULL FOR UPDATE`, [req.params.id]);
+      if (!target) {
+        await tx.query('ROLLBACK');
+        return fail(res, 404, 'Open report not found.');
+      }
+      photoId = target.photo_id;
+      if (action === 'verify') {
+        await tx.query(`UPDATE photo_reports SET status = 'dismissed', reviewed_at = now(), reviewed_by = $2
+          WHERE photo_id = $1 AND status = 'open'`, [photoId, req.user.id]);
+      } else {
+        await tx.query(`UPDATE photo_reports SET status = 'removed', reviewed_at = now(), reviewed_by = $2
+          WHERE photo_id = $1 AND status = 'open'`, [photoId, req.user.id]);
+        await tx.query('DELETE FROM photos WHERE id = $1', [photoId]);
+      }
+      await tx.query('COMMIT');
+    } catch (error) {
+      await tx.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      release?.();
+    }
+
+    if (action === 'remove') await cleanupDeletedPhotos({ db, uploadDir });
+    res.json({ photoId, status: action === 'verify' ? 'dismissed' : 'removed' });
   });
 
   app.use('/api', (_req, res) => fail(res, 404, 'Endpoint not found.'));
