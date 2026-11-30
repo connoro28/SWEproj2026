@@ -2,7 +2,7 @@
 
 Stake is a social accountability app built by Productivity Masters for CEN3031. Its stack is React with Vite for the client, Node.js with Express for the API, and PostgreSQL for persistent data. The local preview and default automated tests use PGlite, an embedded PostgreSQL-compatible database.
 
-**Implemented:** registration, login/logout, member/admin access, scheduled goals, private stake photo uploads, goal activation, photo check-ins, friend requests (API only), a friends' feed, automatic stake release after missed deadlines, photo reporting, and an administrator report-review queue. Administrators can verify and keep reported photos or deny and remove them. **Planned:** projects/collaborators, the friends interface, and reminders.
+**Implemented:** registration, login/logout, member/admin access, scheduled goals, private stake photo uploads, goal activation, photo check-ins, friend requests (API only), a friends' feed, automatic stake release after missed deadlines, photo reporting, an administrator report-review queue, and a portable single-server Docker deployment with persistent PostgreSQL and photo volumes. Administrators can verify and keep reported photos or deny and remove them. **Planned:** projects/collaborators, the friends interface, reminders, and team provisioning of a production server, DNS, and off-server backups.
 
 ## Run locally
 
@@ -38,7 +38,7 @@ The Compose credentials in `.env.example` are for this local database only. Dock
 
 **Never edit a migration that has been committed or run anywhere.** Databases that already applied it will not run it again, so edits silently diverge. Put every schema change in a new, next-numbered file instead; see `server/migrations/README.md`.
 
-For the intended shared-server deployment, all browsers use the same Express server; only that server connects to the central PostgreSQL database and private storage. Do not point each teammate's independent backend at one shared database while keeping separate local upload directories: the photo files would be missing on the other backends. The local preview does not demonstrate multi-machine access.
+For shared use, all browsers connect to one Express server; that server connects to the central PostgreSQL database and the same private photo volume. Do not point independent backends at one shared database while keeping separate local upload directories: the photo files would be missing on other backends. See [Shared deployment](docs/DEPLOYMENT.md) for the portable Docker Compose setup. The local preview does not demonstrate multi-machine access.
 
 ## Check the implementation
 
@@ -141,12 +141,16 @@ server/migrations/          Numbered PostgreSQL migrations
 server/migrate.js           Applies pending migrations once each
 server/test/                Integration tests
 server/preview.js           Single-machine embedded preview
+Dockerfile                  Production Node.js image
+compose.production.yaml     Shared app, database, and HTTPS proxy
+deploy/                     Caddy configuration and production env template
+docs/DEPLOYMENT.md          Shared-server deployment steps
 .github/workflows/check.yml PostgreSQL tests and frontend build
 compose.yaml                Local PostgreSQL service
 var/                        Ignored local data and private photos
 ```
 
-Configuration lives in `.env` (ignored by Git). Keep `.env.example` free of real credentials. For deployment, build the frontend, set `NODE_ENV=production`, set an HTTPS `APP_ORIGIN`, and run `npm start` behind a same-origin HTTPS reverse proxy. Express serves `dist/` in production and uses secure cookies. Deployment, shared persistent photo storage/backups, and production infrastructure remain future work; this starter is for local development.
+Local configuration lives in `.env` (ignored by Git). Keep `.env.example` free of real credentials. The production Compose setup uses HTTPS through Caddy, secure session cookies, a central PostgreSQL service, and a persistent private photo volume. The team still needs to provision the shared server and DNS name and set up off-server backups. See [Shared deployment](docs/DEPLOYMENT.md) for setup, update, and storage details.
 
 ## Team and next work
 
