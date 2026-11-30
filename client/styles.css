@@ -122,6 +122,18 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--border); }
 th { background: #f5f7f5; font-size: 12px; font-weight: 600; color: #59645c; }
 tbody tr:last-child td { border-bottom: 0; }
+.admin-section { margin-bottom: 34px; }
+.admin-report-list { display: grid; gap: 14px; }
+.admin-report { display: grid; grid-template-columns: minmax(140px, 220px) minmax(0, 1fr); gap: 18px; padding: 16px; border: 1px solid var(--border); border-radius: 5px; background: #fff; }
+.admin-report-photo { width: 100%; max-height: 220px; object-fit: contain; background: #f3f5f3; border-radius: 4px; }
+.admin-report-removed { display: grid; min-height: 100px; place-items: center; color: var(--muted); background: #f3f5f3; border-radius: 4px; font-size: 12px; }
+.admin-report-details { min-width: 0; }
+.admin-report-details h3 { margin: 0 0 8px; overflow-wrap: anywhere; }
+.admin-report-details p { margin: 6px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.admin-report-details .admin-report-status { color: #303833; font-weight: 600; }
+.admin-report-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.danger { padding: 9px 15px; border: 1px solid #a94438; border-radius: 4px; background: #fff; color: #923c30; font-size: 13px; font-weight: 550; }
+.danger:hover:not(:disabled) { background: #fff3f1; }
 
 @media (max-width: 800px) {
   .sidebar { gap: 28px; padding: 0 22px; }
@@ -151,4 +163,6 @@ tbody tr:last-child td { border-bottom: 0; }
   .goal-grid { grid-template-columns: 1fr; }
   .goal-card, .new-goal, .account-card { padding: 20px; }
   .account-card dl { grid-template-columns: 85px 1fr; gap: 16px; }
+  .admin-report { grid-template-columns: 1fr; }
+  .admin-report-photo { max-height: 320px; }
 }
