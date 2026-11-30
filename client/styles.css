@@ -132,6 +132,16 @@ tbody tr:last-child td { border-bottom: 0; }
 .admin-report-details p { margin: 6px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .admin-report-details .admin-report-status { color: #303833; font-weight: 600; }
 .admin-report-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.friends-section { max-width: 640px; margin-bottom: 34px; }
+.friends-section label { margin-bottom: 12px; }
+.friends-section .field-help { margin: 0; }
+.member-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 5px; background: #fff; }
+.member-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 58px; padding: 11px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.member-list li:last-child { border-bottom: 0; }
+.member-list strong { font-weight: 550; overflow-wrap: anywhere; min-width: 0; }
+.member-list button { flex-shrink: 0; }
+.member-list button:disabled { cursor: default; }
+.member-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .danger { padding: 9px 15px; border: 1px solid #a94438; border-radius: 4px; background: #fff; color: #923c30; font-size: 13px; font-weight: 550; }
 .danger:hover:not(:disabled) { background: #fff3f1; }
 
